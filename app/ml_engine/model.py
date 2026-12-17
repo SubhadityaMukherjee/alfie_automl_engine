@@ -510,6 +510,8 @@ SUPPORTED_TABULAR_TASK_TYPES = [
     "tabular_classification",
     "tabular_regression",
     "tabular_time_series",
+    # One AutoGluon predictor per comma-separated target column.
+    "tabular_multilabel",
 ]
 
 

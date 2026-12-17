@@ -369,6 +369,92 @@ def test_best_model_training_unexpected_error(
     assert "training" in resp.json()["error"]
 
 
+@patch(
+    "app.tabular_automl.orchestrator.fetch_dataset_metadata",
+    return_value={},
+)
+def test_best_model_multilabel_task_type_accepted(mock_fetch):
+    """tabular_multilabel passes request validation and proceeds to the
+    AutoDW metadata fetch (mocked to fail here) — unlike invalid task types,
+    which are rejected with a 400 before any AutoDW call."""
+    params = {
+        **_VALID_PARAMS,
+        "target_column_name": "spam, urgent",
+        "task_type": "tabular_multilabel",
+    }
+    resp = client.post("/automl/tabular/best_model/", data=params)
+    assert resp.status_code == 502
+    assert "Invalid or empty metadata" in resp.json()["error"]
+
+
+@patch("app.tabular_automl.router.deployment_instructions", return_value="deploy info")
+@patch("app.tabular_automl.orchestrator.upload_model")
+@patch(
+    "app.tabular_automl.orchestrator.build_upload_payload",
+    return_value=("model_id", {"key": "val"}),
+)
+@patch(
+    "app.tabular_automl.orchestrator.convert_leaderboard_safely",
+    return_value=({"score": 0.9}, "leaderboard_str"),
+)
+@patch("app.tabular_automl.orchestrator.serialize_and_zip_predictor")
+@patch(
+    "app.tabular_automl.orchestrator.train_automl",
+    return_value=(MagicMock(), MagicMock(), {}, None),
+)
+@patch("app.tabular_automl.orchestrator.validate_tabular_inputs", return_value=None)
+@patch(
+    "app.tabular_automl.orchestrator.download_dataset",
+    side_effect=_make_download_side_effect(),
+)
+@patch(
+    "app.tabular_automl.orchestrator.resolve_download_url",
+    return_value="http://download",
+)
+@patch(
+    "app.tabular_automl.orchestrator.fetch_dataset_metadata",
+    return_value={"file_type": "csv", "original_filename": "train.csv"},
+)
+def test_best_model_multilabel_success(
+    mock_fetch,
+    mock_resolve,
+    mock_download,
+    mock_validate,
+    mock_train,
+    mock_serialize,
+    mock_convert,
+    mock_payload,
+    mock_upload,
+    mock_instructions,
+):
+    """Full mocked pipeline for a multilabel request: the comma-separated
+    target string reaches train_automl unchanged (string end-to-end) and the
+    request completes with a 200."""
+    zip_path = MagicMock()
+    zip_path.exists.return_value = True
+    mock_serialize.return_value = zip_path
+
+    mock_upload_response = MagicMock()
+    mock_upload_response.status_code = 200
+    mock_upload_response.json.return_value = {"version": "v1"}
+    mock_upload.return_value = mock_upload_response
+
+    params = {
+        **_VALID_PARAMS,
+        "target_column_name": "spam, urgent",
+        "task_type": "tabular_multilabel",
+    }
+    resp = client.post("/automl/tabular/best_model/", data=params)
+
+    assert resp.status_code == 200
+    train_kwargs = mock_train.call_args.kwargs
+    assert train_kwargs["target_column_name"] == "spam, urgent"
+    assert train_kwargs["task_type"] == "tabular_multilabel"
+    # Multilabel request -> the response's deployment instructions are the
+    # multi-label-first rendering.
+    assert mock_instructions.call_args.kwargs == {"multilabel": True}
+
+
 # ---------------------------------------------------------------------------
 # best_model — happy path
 # ---------------------------------------------------------------------------
@@ -429,6 +515,8 @@ def test_best_model_success(
     assert "AutoML training completed" in body["message"]
     assert body["leaderboard"] == "leaderboard_str"
     assert body["deployment_instructions"] == "deploy info"
+    # Generic task type -> the response renders the default instructions.
+    assert mock_instructions.call_args.kwargs == {"multilabel": False}
     # The response reports the AutoDW-assigned model identity for retraining.
     assert body["model_id"] == "model_id"
     assert body["version"] == "v1"

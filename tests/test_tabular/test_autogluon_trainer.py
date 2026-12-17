@@ -2,11 +2,19 @@ import shutil
 import tempfile
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
+from autogluon.tabular import TabularPredictor
 
 from app.core.exceptions import AutoMLConfigError, AutoMLDataError
-from app.ml_engine.trainer import AutoGluonTrainer, _compute_tabular_test_metrics
+from app.ml_engine.trainer import (
+    AutoGluonTrainer,
+    MultilabelTabularPredictor,
+    _compute_multilabel_test_metrics,
+    _compute_tabular_test_metrics,
+    parse_target_columns,
+)
 
 
 class _FakeTabularPredictor:
@@ -358,3 +366,296 @@ def test_train_emissions_disabled_writes_no_csv(tmp_path, small_df):
 
     assert trainer.emissions_summary is None
     assert not (save_path / "emissions.csv").exists()
+
+
+# ---------------------------------------------------------------------------
+# parse_target_columns
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("spam", ["spam"]),
+        ("spam, urgent", ["spam", "urgent"]),
+        (" spam ,  urgent ", ["spam", "urgent"]),
+        ("spam,,urgent", ["spam", "urgent"]),
+        ("spam, spam", ["spam"]),
+        ("spam, spam, urgent", ["spam", "urgent"]),
+        ("", []),
+        (" , , ", []),
+        (None, []),
+    ],
+)
+def test_parse_target_columns(raw, expected):
+    assert parse_target_columns(raw) == expected
+
+
+# ---------------------------------------------------------------------------
+# Multilabel training
+# ---------------------------------------------------------------------------
+
+
+class _RecordingTabularPredictor:
+    """Stand-in predictor that records one fit call per label column."""
+
+    problem_type = "binary"
+    positive_class = 1
+    class_labels = ["0", "1"]
+    fit_calls: list[dict] = []
+
+    def __init__(self, label=None, path=None):
+        self.label = label
+        self.path = path
+
+    def fit(self, train_data=None, time_limit=None, num_gpus=None, num_cpus=None):
+        _RecordingTabularPredictor.fit_calls.append(
+            {
+                "label": self.label,
+                "path": self.path,
+                "time_limit": time_limit,
+                "columns": sorted(str(column) for column in train_data.columns),
+            }
+        )
+        return self
+
+    def clone_for_deployment(self, path):
+        raise RuntimeError("clone unsupported in fake")
+
+    def leaderboard(self, data):
+        return pd.DataFrame(
+            {
+                "model": [f"Model_{self.label}"],
+                "eval_metric": ["accuracy"],
+                "score_val": [0.8],
+                "score_test": [0.7],
+            }
+        )
+
+    def predict_proba(self, data):
+        n = len(data)
+        return pd.DataFrame({"0": [0.8] * n, "1": [0.2] * n})
+
+    def predict(self, data):
+        return pd.Series([0] * len(data), index=data.index)
+
+
+@pytest.fixture
+def multilabel_df():
+    return pd.DataFrame(
+        {
+            "f1": [1, 2, 3, 4, 5, 6],
+            "spam": [0, 1, 0, 1, 0, 1],
+            "urgent": [1, 0, 1, 0, 1, 0],
+        }
+    )
+
+
+def test_train_multilabel_with_fake_predictors(tmp_path, multilabel_df):
+    _RecordingTabularPredictor.fit_calls = []
+    trainer = AutoGluonTrainer(
+        save_model_path=tmp_path, PredictorClass=_RecordingTabularPredictor
+    )
+
+    leaderboard, wrapper, test_metrics, train_acc = trainer.train(
+        train_df=multilabel_df,
+        test_df=None,
+        target_column="spam, urgent",
+        time_limit=30,
+    )
+
+    assert isinstance(wrapper, MultilabelTabularPredictor)
+    assert wrapper.labels == ["spam", "urgent"]
+    assert wrapper.problem_type == "multilabel"
+
+    # One fit per label; the other label column is dropped (no leakage).
+    fits = {call["label"]: call for call in _RecordingTabularPredictor.fit_calls}
+    assert set(fits) == {"spam", "urgent"}
+    assert fits["spam"]["columns"] == ["f1", "spam"]
+    assert fits["urgent"]["columns"] == ["f1", "urgent"]
+    # The caller's time budget is split evenly across labels.
+    assert fits["spam"]["time_limit"] == 15
+    assert fits["urgent"]["time_limit"] == 15
+
+    # One leaderboard per label with a leading label column.
+    assert "label" in leaderboard.columns
+    assert set(leaderboard["label"]) == {"spam", "urgent"}
+
+    # Per-label suites plus multilabel aggregates.
+    assert "spam:accuracy" in test_metrics
+    assert "urgent:accuracy" in test_metrics
+    for key in ("hamming_accuracy", "exact_match_accuracy", "micro_f1", "macro_f1"):
+        assert key in test_metrics
+    assert train_acc is not None
+    assert 0.0 <= train_acc <= 1.0
+
+    # Metadata sidecar mapping (clone unsupported in fake -> base dirs).
+    assert wrapper.predictor_dirs == {
+        "spam": "labels/label_0",
+        "urgent": "labels/label_1",
+    }
+    assert wrapper.to_metadata()["labels"] == ["spam", "urgent"]
+
+    # Wrapper prediction drops other label columns before delegating.
+    preds = wrapper.predict(multilabel_df)
+    assert list(preds.columns) == ["spam", "urgent"]
+
+
+def test_train_multilabel_missing_label_column(tmp_path, multilabel_df):
+    trainer = AutoGluonTrainer(
+        save_model_path=tmp_path, PredictorClass=_RecordingTabularPredictor
+    )
+    with pytest.raises(AutoMLDataError, match="urgent"):
+        trainer.train(
+            train_df=multilabel_df,
+            test_df=None,
+            target_column="spam, nope",
+            time_limit=30,
+        )
+
+
+def test_train_trailing_comma_stays_single_label(tmp_path, multilabel_df):
+    _RecordingTabularPredictor.fit_calls = []
+    trainer = AutoGluonTrainer(
+        save_model_path=tmp_path, PredictorClass=_RecordingTabularPredictor
+    )
+    trainer.train(
+        train_df=multilabel_df.drop(columns=["urgent"]),
+        test_df=None,
+        target_column="spam, ",
+        time_limit=10,
+    )
+    fits = _RecordingTabularPredictor.fit_calls
+    assert len(fits) == 1
+    assert fits[0]["label"] == "spam"
+
+
+# ---------------------------------------------------------------------------
+# _compute_multilabel_test_metrics
+# ---------------------------------------------------------------------------
+
+
+def _perfect_binary_fake(label):
+    """Binary fake whose probabilities reproduce the column exactly."""
+    values = {"spam": [0, 1, 1, 0], "urgent": [1, 0, 0, 1]}[label]
+    proba = pd.DataFrame(
+        {
+            "0": [0.9 if value == 0 else 0.1 for value in values],
+            "1": [0.1 if value == 0 else 0.9 for value in values],
+        }
+    )
+    return _FakeTabularPredictor(
+        "binary",
+        proba=proba,
+        pred=pd.Series(values),
+        positive_class=1,
+        class_labels=["0", "1"],
+    )
+
+
+def test_multilabel_test_metrics_perfect_fakes():
+    test_df = pd.DataFrame({"spam": [0, 1, 1, 0], "urgent": [1, 0, 0, 1]})
+    wrapper = MultilabelTabularPredictor(
+        labels=["spam", "urgent"],
+        predictors={
+            "spam": _perfect_binary_fake("spam"),
+            "urgent": _perfect_binary_fake("urgent"),
+        },
+        predictor_dirs={"spam": "labels/label_0", "urgent": "labels/label_1"},
+    )
+
+    metrics = _compute_multilabel_test_metrics(wrapper, test_df, ["spam", "urgent"])
+
+    assert metrics["spam:accuracy"] == pytest.approx(1.0)
+    assert metrics["urgent:accuracy"] == pytest.approx(1.0)
+    assert metrics["hamming_accuracy"] == pytest.approx(1.0)
+    assert metrics["exact_match_accuracy"] == pytest.approx(1.0)
+    assert metrics["micro_f1"] == pytest.approx(1.0)
+    assert metrics["macro_f1"] == pytest.approx(1.0)
+
+
+def test_multilabel_test_metrics_one_wrong_label():
+    # 'urgent' predictions flip one row: 7/8 correct cells, 3/4 exact rows.
+    test_df = pd.DataFrame({"spam": [0, 1, 1, 0], "urgent": [1, 0, 0, 1]})
+    urgent = _perfect_binary_fake("urgent")
+    urgent._pred = pd.Series([1, 0, 0, 0])  # last row predicted 0 instead of 1
+    urgent._proba = pd.DataFrame({"0": [0.1, 0.9, 0.9, 0.9], "1": [0.9, 0.1, 0.1, 0.1]})
+    wrapper = MultilabelTabularPredictor(
+        labels=["spam", "urgent"],
+        predictors={"spam": _perfect_binary_fake("spam"), "urgent": urgent},
+        predictor_dirs={"spam": "labels/label_0", "urgent": "labels/label_1"},
+    )
+
+    metrics = _compute_multilabel_test_metrics(wrapper, test_df, ["spam", "urgent"])
+
+    assert metrics["hamming_accuracy"] == pytest.approx(7 / 8)
+    assert metrics["exact_match_accuracy"] == pytest.approx(3 / 4)
+    assert metrics["urgent:accuracy"] == pytest.approx(3 / 4)
+
+
+def test_multilabel_test_metrics_mixed_problem_types():
+    # A regression label contributes its suite but is excluded from the
+    # binary indicator aggregates.
+    test_df = pd.DataFrame({"spam": [0, 1, 1, 0], "score": [1.0, 2.0, 3.0, 4.0]})
+    wrapper = MultilabelTabularPredictor(
+        labels=["spam", "score"],
+        predictors={
+            "spam": _perfect_binary_fake("spam"),
+            "score": _FakeTabularPredictor(
+                "regression", pred=pd.Series([1.0, 2.0, 5.0, 4.0])
+            ),
+        },
+        predictor_dirs={"spam": "labels/label_0", "score": "labels/label_1"},
+    )
+
+    metrics = _compute_multilabel_test_metrics(wrapper, test_df, ["spam", "score"])
+
+    assert "score:r2" in metrics
+    assert "spam:accuracy" in metrics
+    assert metrics["hamming_accuracy"] == pytest.approx(1.0)
+    assert metrics["exact_match_accuracy"] == pytest.approx(1.0)
+
+
+@pytest.mark.slow
+def test_train_multilabel_real_autogluon(tmp_path):
+    """End-to-end multilabel fit with real AutoGluon (small budget)."""
+    rng = np.random.default_rng(7)
+    n = 80
+    signal = rng.normal(size=n)
+    df = pd.DataFrame(
+        {
+            "f1": signal,
+            "f2": rng.normal(size=n),
+            "spam": (signal > np.median(signal)).astype(int),
+            "urgent": (np.abs(signal) > 1.0).astype(int),
+        }
+    )
+    trainer = AutoGluonTrainer(save_model_path=tmp_path)
+
+    leaderboard, wrapper, test_metrics, train_acc = trainer.train(
+        train_df=df, test_df=None, target_column="spam, urgent", time_limit=40
+    )
+
+    assert isinstance(wrapper, MultilabelTabularPredictor)
+    assert "label" in leaderboard.columns
+    assert set(leaderboard["label"]) == {"spam", "urgent"}
+    for key in (
+        "hamming_accuracy",
+        "exact_match_accuracy",
+        "micro_f1",
+        "macro_f1",
+        "spam:accuracy",
+        "urgent:accuracy",
+    ):
+        assert key in test_metrics, test_metrics
+    assert train_acc is not None
+    assert 0.0 <= train_acc <= 1.0
+
+    # Every sub-predictor is a vanilla TabularPredictor loadable from disk.
+    for label, rel_dir in wrapper.predictor_dirs.items():
+        loaded = TabularPredictor.load(path=str(tmp_path / rel_dir))
+        assert loaded.label == label
+
+    # Wrapper prediction yields one column per label.
+    preds = wrapper.predict(df.head(5))
+    assert list(preds.columns) == ["spam", "urgent"]

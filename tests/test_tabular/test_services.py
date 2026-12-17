@@ -13,9 +13,11 @@ from app.core.exceptions import (
     AutoMLSerializationError,
     AutoMLValidationError,
 )
+from app.ml_engine.trainer import MultilabelTabularPredictor
 from app.tabular_automl.services import (
     build_upload_payload,
     convert_leaderboard_safely,
+    deployment_instructions,
     extract_tabular_metrics_for_autodw,
     extract_text_feature_mapping,
     load_table,
@@ -140,6 +142,50 @@ def test_load_table_zip_without_tabular_member_raises(tmp_path):
             "tabular_classification",
             "col_not",
             "Target column 'col_not' not found. Available columns: col_1, col_2",
+        ),
+        # Multi-label: comma-separated target columns.
+        ("tabular_multilabel", "col_1, col_2", None),
+        ("tabular_multilabel", " col_1 ,  col_2 ", None),
+        ("tabular_multilabel", "col_1,col_2,", None),
+        (
+            "tabular_multilabel",
+            "col_1",
+            "task_type 'tabular_multilabel' requires at least two "
+            "comma-separated target columns in target_column_name",
+        ),
+        (
+            "tabular_multilabel",
+            "col_1, col_1",
+            "task_type 'tabular_multilabel' requires at least two "
+            "comma-separated target columns in target_column_name",
+        ),
+        (
+            "tabular_multilabel",
+            "col_1, col_missing",
+            "Target column 'col_missing' not found. Available columns: col_1, col_2",
+        ),
+        (
+            "tabular_multilabel",
+            "nope, col_missing",
+            "Target columns ['nope', 'col_missing'] not found. "
+            "Available columns: col_1, col_2",
+        ),
+        (
+            "tabular_classification",
+            "col_1, col_2",
+            "Multiple comma-separated target columns are only supported with "
+            "task_type 'tabular_multilabel'",
+        ),
+        (
+            "tabular_classification",
+            "col_1, col_missing",
+            "Multiple comma-separated target columns are only supported with "
+            "task_type 'tabular_multilabel'",
+        ),
+        (
+            "tabular_classification",
+            ",,,",
+            "target_column_name must contain at least one column name",
         ),
     ],
 )
@@ -329,6 +375,133 @@ def test_serialize_and_zip_contains_text_feature_mapping(tmp_path):
         assert data == {"ngram_features": {}, "multimodal_text_model_dirs": []}
 
 
+def test_serialize_and_zip_multilabel_writes_metadata(tmp_path):
+    wrapper = MultilabelTabularPredictor(
+        labels=["spam", "urgent"],
+        predictors={"spam": {}, "urgent": {}},
+        predictor_dirs={"spam": "labels/label_0", "urgent": "labels/label_1"},
+    )
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    zip_path = serialize_and_zip_predictor(wrapper, model_dir, tmp_path)
+
+    metadata = json.loads((model_dir / "multilabel_metadata.json").read_text())
+    assert metadata["task_type"] == "tabular_multilabel"
+    assert metadata["labels"] == ["spam", "urgent"]
+    assert metadata["predictor_dirs"] == {
+        "spam": "labels/label_0",
+        "urgent": "labels/label_1",
+    }
+    # The sidecar points consumers at the in-zip loading recipe.
+    assert "tabular_deployment_instructions.md" in metadata["note"]
+    # The sidecar ships inside the uploaded zip, next to the wrapper pickle.
+    with zipfile.ZipFile(zip_path) as zf:
+        names = zf.namelist()
+    assert "multilabel_metadata.json" in names
+    assert "predictor.pkl" in names
+
+
+# ---------------------------------------------------------------------------
+# deployment instructions (multi-label aware rendering)
+# ---------------------------------------------------------------------------
+
+
+def _render_instructions_or_skip(**kwargs) -> str:
+    """Render the deployment-instructions template, or skip the test.
+
+    The template lives under JINJAPATH (set in CI and the local .env); when
+    it cannot be loaded the service degrades to a fallback string and the
+    content assertions below would be meaningless.
+    """
+    rendered = deployment_instructions(**kwargs)
+    if rendered.startswith("No instructions"):
+        pytest.skip("prompt templates not available (JINJAPATH)")
+    return rendered
+
+
+def test_deployment_instructions_multilabel_leads_with_recipe():
+    doc = _render_instructions_or_skip(multilabel=True)
+
+    assert "Multi-label model - Loading" in doc
+    assert "multilabel_metadata.json" in doc
+    # The generic single-predictor snippet does not appear for multilabel
+    # models — loading it would not work for them.
+    assert "## Tabular model - Loading" not in doc
+    # The per-label recipe comes before the (shared) deployment section.
+    assert doc.index("Multi-label model - Loading") < doc.index(
+        "Tabular model - Deployment"
+    )
+    assert "apply to each per-label sub-predictor" in doc
+
+
+def test_deployment_instructions_default_keeps_generic_and_reference():
+    doc = _render_instructions_or_skip()
+
+    # Generic rendering: single-predictor loading first, then the multi-label
+    # reference section for users of the static instructions endpoint.
+    assert "## Tabular model - Loading" in doc
+    assert "Multi-label models (task type `tabular_multilabel`)" in doc
+    assert doc.index("Tabular model - Loading") < doc.index("Multi-label models")
+    assert "Multi-label model - Loading" not in doc.split("Multi-label models")[0]
+
+
+def test_serialize_and_zip_multilabel_instructions_lead_with_recipe(tmp_path):
+    _render_instructions_or_skip(multilabel=True)  # skip when no templates
+
+    wrapper = MultilabelTabularPredictor(
+        labels=["spam", "urgent"],
+        predictors={"spam": {}, "urgent": {}},
+        predictor_dirs={"spam": "labels/label_0", "urgent": "labels/label_1"},
+    )
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    serialize_and_zip_predictor(wrapper, model_dir, tmp_path)
+
+    instructions = (model_dir / "tabular_deployment_instructions.md").read_text()
+    assert "Multi-label model - Loading" in instructions
+    assert "## Tabular model - Loading" not in instructions
+    # The same file ships inside the uploaded zip.
+    with zipfile.ZipFile(tmp_path / "automl_predictor.zip") as zf:
+        assert "tabular_deployment_instructions.md" in zf.namelist()
+
+
+def test_serialize_and_zip_generic_instructions_stay_default(tmp_path):
+    _render_instructions_or_skip()  # skip when no templates
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    serialize_and_zip_predictor({"foo": "bar"}, model_dir, tmp_path)
+
+    instructions = (model_dir / "tabular_deployment_instructions.md").read_text()
+    assert "## Tabular model - Loading" in instructions
+    assert "Multi-label model - Loading" not in instructions
+
+
+def test_build_upload_payload_renders_task_specific_instructions(monkeypatch):
+    """The AutoDW upload's deployment_instructions field is multilabel-first
+    for multilabel models and the generic rendering for everything else."""
+    calls: list[bool] = []
+
+    def _recorder(multilabel=False):
+        calls.append(multilabel)
+        return "instructions"
+
+    monkeypatch.setattr(
+        "app.tabular_automl.services.deployment_instructions", _recorder
+    )
+
+    _, multilabel_payload = build_upload_payload(
+        "ds1", "v1", {}, "tabular_multilabel", {"models": []}
+    )
+    _, generic_payload = build_upload_payload(
+        "ds1", "v1", {}, "tabular_classification", {"models": []}
+    )
+
+    assert calls == [True, False]
+    assert multilabel_payload["deployment_instructions"] == "instructions"
+    assert generic_payload["deployment_instructions"] == "instructions"
+
+
 # ---------------------------------------------------------------------------
 # extract_text_feature_mapping
 # ---------------------------------------------------------------------------
@@ -454,7 +627,9 @@ def test_build_upload_payload_without_version():
 def test_build_upload_payload_includes_deployment_instructions(monkeypatch):
     from app.tabular_automl import services as svc
 
-    monkeypatch.setattr(svc, "deployment_instructions", lambda: "deploy me")
+    monkeypatch.setattr(
+        svc, "deployment_instructions", lambda multilabel=False: "deploy me"
+    )
     _, data = build_upload_payload(
         dataset_id="ds-789",
         dataset_version="v1",
@@ -565,6 +740,42 @@ def test_extract_tabular_metrics_numpy_scalars():
     assert metrics["val_acc"] == 0.5
     assert metrics["test_acc"] == 0.4
     assert all(isinstance(v, float) for k, v in metrics.items() if k != "train_acc")
+
+
+def test_extract_tabular_metrics_multilabel_means_per_label():
+    # Multilabel leaderboards: one AutoGluon board per label with a leading
+    # "label" column — val/test scores are per-label best-row means.
+    leaderboard = pd.DataFrame(
+        {
+            "label": ["spam", "spam", "urgent", "urgent"],
+            "model": ["BestSpam", "SecondSpam", "BestUrgent", "SecondUrgent"],
+            "score_val": [0.9, 0.8, 0.7, 0.6],
+            "score_test": [0.8, 0.7, 0.6, 0.5],
+        }
+    )
+    metrics, algorithm = extract_tabular_metrics_for_autodw(leaderboard, train_acc=0.95)
+    assert metrics["val_acc"] == pytest.approx((0.9 + 0.7) / 2)
+    assert metrics["test_acc"] == pytest.approx((0.8 + 0.6) / 2)
+    assert metrics["train_acc"] == pytest.approx(0.95)
+    # Best model of the best-scoring label.
+    assert algorithm == "BestSpam"
+
+
+def test_extract_tabular_metrics_multilabel_falls_back_to_hamming():
+    leaderboard = pd.DataFrame(
+        {
+            "label": ["spam", "urgent"],
+            "model": ["BestSpam", "BestUrgent"],
+            "score_val": [0.9, 0.7],
+        }
+    )
+    metrics, _ = extract_tabular_metrics_for_autodw(
+        leaderboard, {"hamming_accuracy": 0.75}
+    )
+    # No AutoGluon test scores -> engine-computed hamming accuracy.
+    assert metrics["test_acc"] == pytest.approx(0.75)
+    assert metrics["val_acc"] == pytest.approx(0.8)
+    assert metrics["train_acc"] is None
 
 
 def test_build_upload_payload_forwards_tabular_metrics():

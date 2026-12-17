@@ -267,6 +267,70 @@ def _compute_tabular_test_metrics(
         return {}
 
 
+def _compute_multilabel_test_metrics(
+    wrapper: "MultilabelTabularPredictor", test_df: pd.DataFrame, labels: list[str]
+) -> dict[str, float]:
+    """Metrics suite for a multilabel fit: per-label suites plus aggregates.
+
+    Each label gets the shared single-label suite (dispatching on the
+    sub-predictor's own problem type), flattened as ``"<label>:<metric>"``.
+    Over the labels whose sub-predictors resolved to binary, the multilabel
+    aggregates are computed: ``hamming_accuracy`` (share of correct
+    row/label decisions), ``exact_match_accuracy`` (share of rows where
+    every label is correct) and micro/macro F1 on the binary indicator
+    matrices. Non-binary labels simply contribute their per-label suite.
+
+    Best-effort like the single-label suite: failures shrink the dict and
+    never fail training.
+    """
+    metrics: dict[str, float] = {}
+    try:
+        for label in labels:
+            sub = wrapper.predictors.get(label)
+            if sub is None:
+                continue
+            frame = wrapper.frame_for(label, test_df)
+            for name, value in _compute_tabular_test_metrics(sub, frame, label).items():
+                metrics[f"{label}:{name}"] = value
+    except Exception as e:
+        logger.warning("Failed to compute per-label multilabel metrics: %s", e)
+
+    try:
+        y_true_cols: list[np.ndarray] = []
+        y_pred_cols: list[np.ndarray] = []
+        for label in labels:
+            sub = wrapper.predictors.get(label)
+            if sub is None or str(getattr(sub, "problem_type", "")) != "binary":
+                continue
+            positive = getattr(sub, "positive_class", None)
+            if positive is None:
+                continue
+            frame = wrapper.frame_for(label, test_df)
+            y_pred = pd.Series(sub.predict(frame)).astype(str)
+            y_true_cols.append(
+                (test_df[label].astype(str) == str(positive)).astype(int).to_numpy()
+            )
+            y_pred_cols.append((y_pred == str(positive)).astype(int).to_numpy())
+
+        if y_true_cols:
+            y_true_matrix = np.column_stack(y_true_cols)
+            y_pred_matrix = np.column_stack(y_pred_cols)
+            metrics["hamming_accuracy"] = float((y_true_matrix == y_pred_matrix).mean())
+            metrics["exact_match_accuracy"] = float(
+                (y_true_matrix == y_pred_matrix).all(axis=1).mean()
+            )
+            metrics["micro_f1"] = float(
+                f1_score(y_true_matrix, y_pred_matrix, average="micro", zero_division=0)
+            )
+            metrics["macro_f1"] = float(
+                f1_score(y_true_matrix, y_pred_matrix, average="macro", zero_division=0)
+            )
+    except Exception as e:
+        logger.warning("Failed to compute multilabel aggregate metrics: %s", e)
+
+    return metrics
+
+
 class EarlyStopping:
     """Simple early stopping callback based on monitored metric."""
 
@@ -953,6 +1017,100 @@ if not 0 < DEFAULT_TABULAR_TRAIN_TEST_SPLIT_SIZE < 1:
     )
 
 
+def parse_target_columns(target: str | None) -> list[str]:
+    """Split a comma-separated target-column string into clean column names.
+
+    The tabular endpoint deliberately keeps ``target_column_name`` a single
+    string end-to-end (HTTP form -> orchestrator -> services -> trainer) so
+    no list type has to ripple through the rest of the stack. Multi-label
+    training is requested as one comma-separated string (``"spam, urgent"``)
+    and parsed into a list only here and in input validation. A column name
+    that itself contains a comma therefore cannot be targeted — documented
+    in the endpoint docs and the accepted-format template.
+
+    Whitespace around each entry is stripped, empty entries are dropped and
+    duplicates are removed while preserving order.
+    """
+    if not target or not isinstance(target, str):
+        return []
+    names: list[str] = []
+    for entry in target.split(","):
+        name = entry.strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+class MultilabelTabularPredictor:
+    """Runtime handle over the per-label predictors of a multilabel fit.
+
+    AutoGluon 1.x has no native ``multilabel`` problem type — its own
+    multilabel tutorial trains one standard ``TabularPredictor`` per label
+    column. This wrapper bundles those per-label predictors so the rest of
+    the pipeline can treat a multilabel result like a single predictor
+    object (pickle, predict, metadata sidecar).
+
+    Every sub-predictor is saved in its own directory on disk and remains a
+    plain AutoGluon ``TabularPredictor`` that consumers can load anywhere
+    with ``TabularPredictor.load(dir)`` — no dependency on this class. The
+    ``predictor_dirs`` mapping (label -> directory relative to the trainer's
+    save path) is written into the model zip as ``multilabel_metadata.json``
+    by the serialization step.
+    """
+
+    problem_type = "multilabel"
+
+    def __init__(
+        self,
+        labels: list[str],
+        predictors: dict[str, Any],
+        predictor_dirs: dict[str, str],
+    ):
+        self.labels = list(labels)
+        self.predictors = dict(predictors)
+        self.predictor_dirs = dict(predictor_dirs)
+
+    def frame_for(self, label: str, data: pd.DataFrame) -> pd.DataFrame:
+        """Return ``data`` without the *other* label columns.
+
+        Sub-predictors never saw the other labels during training (they are
+        dropped per label to avoid label leakage), so the same columns are
+        removed before delegating prediction.
+        """
+        others = [column for column in self.labels if column != label]
+        return data.drop(columns=others, errors="ignore")
+
+    def predict(self, data: pd.DataFrame) -> pd.DataFrame:
+        """Per-label hard predictions, one output column per label."""
+        return pd.DataFrame(
+            {
+                label: self.predictors[label].predict(self.frame_for(label, data))
+                for label in self.labels
+            }
+        )
+
+    def predict_proba(self, data: pd.DataFrame) -> dict[str, Any]:
+        """Per-label probabilities: label -> probability frame/Series."""
+        return {
+            label: self.predictors[label].predict_proba(self.frame_for(label, data))
+            for label in self.labels
+        }
+
+    def to_metadata(self) -> dict[str, Any]:
+        """JSON-serializable sidecar describing how to load the sub-predictors."""
+        return {
+            "task_type": "tabular_multilabel",
+            "labels": list(self.labels),
+            "predictor_dirs": dict(self.predictor_dirs),
+            "note": (
+                "Each directory in predictor_dirs holds a standard AutoGluon "
+                "TabularPredictor; load it with TabularPredictor.load(dir). "
+                "See tabular_deployment_instructions.md (shipped next to this "
+                "file in the model zip) for the full loading recipe."
+            ),
+        }
+
+
 class AutoGluonTrainer:
     """Wrapper around AutoGluon Tabular training routines."""
 
@@ -987,19 +1145,27 @@ class AutoGluonTrainer:
         time_limit: int,
         num_cpus: str | int = "auto",
         num_gpus: str | int = "auto",
-    ) -> tuple[pd.DataFrame, TabularPredictor, dict[str, float], float | None]:
+    ) -> tuple[pd.DataFrame, Any, dict[str, float], float | None]:
         """Train an AutoGluon model on the given DataFrames.
 
-        Validates the target column and time limit, splits train/test if no
-        test set was supplied, fits the predictor within the time limit, then
-        tries to clone the predictor for deployment (falling back to the
-        original on failure), produces the leaderboard on the test set, and
-        computes a metrics suite on the same test set (best-effort).
+        ``target_column`` is a comma-separated string (see
+        ``parse_target_columns``): one column trains exactly as before, two
+        or more columns train one AutoGluon predictor per label (multilabel).
+        The time budget is honored for the whole call — for multilabel it is
+        split evenly across labels.
+
+        Validates the target column(s) and time limit, splits train/test if
+        no test set was supplied, fits within the time limit, then tries to
+        clone the predictor(s) for deployment (falling back to the original
+        on failure), produces the leaderboard on the test set, and computes
+        a metrics suite on the same test set (best-effort).
 
         Returns ``(leaderboard, predictor, test_metrics, train_acc)`` where
-        ``test_metrics`` is empty when the suite could not be computed and
-        ``train_acc`` is the best model's training-set accuracy (``None``
-        for regression or when not computable). Also writes
+        ``predictor`` is a ``TabularPredictor`` for single-label fits and a
+        ``MultilabelTabularPredictor`` for multilabel fits, ``test_metrics``
+        is empty when the suite could not be computed, and ``train_acc`` is
+        the best model's training-set accuracy (``None`` for regression or
+        when not computable; the per-label mean for multilabel). Also writes
         ``emissions.csv`` (CO2eq/energy tracking) into ``save_model_path``
         and exposes the summary as ``self.emissions_summary``.
         """
@@ -1009,18 +1175,34 @@ class AutoGluonTrainer:
         if train_df is None or train_df.empty:
             raise AutoMLDataError("train_df cannot be None or empty")
 
-        if not target_column or not isinstance(target_column, str):
+        labels = parse_target_columns(target_column)
+        if not labels:
             raise AutoMLDataError("target_column must be a non-empty string")
 
-        if target_column not in train_df.columns:
+        missing = [column for column in labels if column not in train_df.columns]
+        if missing:
+            if len(missing) == 1:
+                raise AutoMLDataError(
+                    f"target_column '{missing[0]}' not found in train_df columns: "
+                    f"{train_df.columns.tolist()}"
+                )
             raise AutoMLDataError(
-                f"target_column '{target_column}' not found in train_df columns: {train_df.columns.tolist()}"
+                f"target_columns {missing} not found in train_df columns: "
+                f"{train_df.columns.tolist()}"
             )
 
-        if test_df is not None and target_column not in test_df.columns:
-            raise AutoMLDataError(
-                f"target_column '{target_column}' not found in test_df columns: {test_df.columns.tolist()}"
-            )
+        if test_df is not None:
+            missing = [column for column in labels if column not in test_df.columns]
+            if missing:
+                if len(missing) == 1:
+                    raise AutoMLDataError(
+                        f"target_column '{missing[0]}' not found in test_df columns: "
+                        f"{test_df.columns.tolist()}"
+                    )
+                raise AutoMLDataError(
+                    f"target_columns {missing} not found in test_df columns: "
+                    f"{test_df.columns.tolist()}"
+                )
 
         if not isinstance(time_limit, int) or time_limit <= 0:
             raise AutoMLConfigError(
@@ -1035,13 +1217,6 @@ class AutoGluonTrainer:
             logger.exception("Failed to split train/test data")
             raise AutoMLDataError(f"Train/test split failed: {e}") from e
 
-        try:
-            train_dataset = self.DatasetClass(final_train_df)
-            test_dataset = self.DatasetClass(final_test_df)
-        except Exception as e:
-            logger.exception("Failed to create TabularDataset")
-            raise AutoMLDataError(f"Dataset creation failed: {e}") from e
-
         # Track CO2eq emissions for the whole fit+evaluation. The CSV is
         # written into save_model_path, which serialize_and_zip_predictor
         # packages into the uploaded zip; the summary is kept on
@@ -1052,50 +1227,193 @@ class AutoGluonTrainer:
             output_dir=self.save_model_path,
         )
         with emissions_tracker:
+            if len(labels) == 1:
+                leaderboard, predictor, test_metrics, train_acc = self._fit_single(
+                    final_train_df,
+                    final_test_df,
+                    labels[0],
+                    time_limit,
+                    num_cpus,
+                    num_gpus,
+                )
+            else:
+                leaderboard, predictor, test_metrics, train_acc = self._fit_multilabel(
+                    final_train_df,
+                    final_test_df,
+                    labels,
+                    time_limit,
+                    num_cpus,
+                    num_gpus,
+                )
+        self.emissions_summary = emissions_tracker.summary
+        return leaderboard, predictor, test_metrics, train_acc
+
+    def _fit_single(
+        self,
+        final_train_df: pd.DataFrame,
+        final_test_df: pd.DataFrame,
+        target_column: str,
+        time_limit: int,
+        num_cpus: str | int,
+        num_gpus: str | int,
+    ) -> tuple[pd.DataFrame, Any, dict[str, float], float | None]:
+        """Single-label fit: one TabularPredictor, unchanged legacy behaviour."""
+        try:
+            train_dataset = self.DatasetClass(final_train_df)
+            test_dataset = self.DatasetClass(final_test_df)
+        except Exception as e:
+            logger.exception("Failed to create TabularDataset")
+            raise AutoMLDataError(f"Dataset creation failed: {e}") from e
+
+        try:
+            predictor = self.PredictorClass(
+                label=target_column, path=str(self.save_model_path)
+            ).fit(
+                train_data=train_dataset,
+                time_limit=time_limit,
+                num_gpus=num_gpus,
+                num_cpus=num_cpus,
+            )
+        except Exception as e:
+            logger.exception("AutoGluon training failed")
+            raise AutoMLTrainingError(f"Model training failed: {e}") from e
+
+        try:
+            save_path_clone_opt = self.save_model_path / "-clone-opt"
+            path_clone_opt = predictor.clone_for_deployment(
+                path=str(save_path_clone_opt)
+            )
+            predictor_clone_opt = self.PredictorClass.load(path=str(path_clone_opt))
+        except Exception as e:
+            logger.warning(
+                f"Failed to clone model for deployment, falling back to base predictor: {e}"
+            )
+            predictor_clone_opt = predictor
+
+        try:
+            leaderboard = predictor.leaderboard(test_dataset)
+        except Exception as e:
+            logger.exception("Failed to generate leaderboard")
+            raise AutoMLLeaderboardError(f"Leaderboard generation failed: {e}") from e
+
+        test_metrics: dict[str, float] = _compute_tabular_test_metrics(
+            predictor_clone_opt, final_test_df, target_column
+        )
+        # Accuracy of the best model on its own training data — best-effort
+        # (None for regression or when the suite could not be computed).
+        train_metrics: dict[str, float] = _compute_tabular_test_metrics(
+            predictor_clone_opt, final_train_df, target_column
+        )
+        train_acc: float | None = train_metrics.get("accuracy")
+        return leaderboard, predictor_clone_opt, test_metrics, train_acc
+
+    def _fit_multilabel(
+        self,
+        final_train_df: pd.DataFrame,
+        final_test_df: pd.DataFrame,
+        labels: list[str],
+        time_limit: int,
+        num_cpus: str | int,
+        num_gpus: str | int,
+    ) -> tuple[
+        pd.DataFrame, MultilabelTabularPredictor, dict[str, float], float | None
+    ]:
+        """Multilabel fit: one AutoGluon TabularPredictor per label column.
+
+        AutoGluon 1.x has no native multilabel problem type, so each label
+        column gets its own vanilla predictor (AutoGluon's own multilabel
+        recipe). For each label the *other* label columns are dropped from
+        the fit frame so no label leaks in as a feature; the same columns
+        are removed again at prediction time (see
+        ``MultilabelTabularPredictor.frame_for``). The caller's time budget
+        is split evenly across labels; ``time_budget=60`` with three labels
+        gives each fit ~20 seconds.
+        """
+        per_label_time_limit = max(1, time_limit // len(labels))
+        logger.info(
+            "Multilabel fit: %d label column(s) %s; per-label time limit %d s "
+            "(caller budget %d s)",
+            len(labels),
+            labels,
+            per_label_time_limit,
+            time_limit,
+        )
+
+        labels_root = self.save_model_path / "labels"
+        predictors: dict[str, Any] = {}
+        predictor_dirs: dict[str, str] = {}
+        base_predictors: dict[str, Any] = {}
+
+        for index, label in enumerate(labels):
+            label_dir = labels_root / f"label_{index}"
+            label_dir.mkdir(parents=True, exist_ok=True)
+            others = [column for column in labels if column != label]
             try:
-                predictor = self.PredictorClass(
-                    label=target_column, path=str(self.save_model_path)
-                ).fit(
+                train_dataset = self.DatasetClass(final_train_df.drop(columns=others))
+                predictor = self.PredictorClass(label=label, path=str(label_dir)).fit(
                     train_data=train_dataset,
-                    time_limit=time_limit,
+                    time_limit=per_label_time_limit,
                     num_gpus=num_gpus,
                     num_cpus=num_cpus,
                 )
             except Exception as e:
-                logger.exception("AutoGluon training failed")
-                raise AutoMLTrainingError(f"Model training failed: {e}") from e
+                logger.exception("AutoGluon training failed for label '%s'", label)
+                raise AutoMLTrainingError(
+                    f"Model training failed for label '{label}': {e}"
+                ) from e
+            base_predictors[label] = predictor
+            predictor_dirs[label] = f"labels/label_{index}"
 
+            # Deployment-optimized clone per label (fall back to the base
+            # predictor per label on failure), mirroring the single-label fit.
             try:
-                save_path_clone_opt = self.save_model_path / "-clone-opt"
-                path_clone_opt = predictor.clone_for_deployment(
-                    path=str(save_path_clone_opt)
-                )
-                predictor_clone_opt = self.PredictorClass.load(path=str(path_clone_opt))
+                clone_dir = labels_root / f"label_{index}-clone-opt"
+                path_clone_opt = predictor.clone_for_deployment(path=str(clone_dir))
+                predictors[label] = self.PredictorClass.load(path=str(path_clone_opt))
+                predictor_dirs[label] = f"labels/label_{index}-clone-opt"
             except Exception as e:
                 logger.warning(
-                    f"Failed to clone model for deployment, falling back to base predictor: {e}"
+                    "Failed to clone model for label '%s' for deployment, "
+                    "falling back to base predictor: %s",
+                    label,
+                    e,
                 )
-                predictor_clone_opt = predictor
+                predictors[label] = predictor
 
+        # Leaderboards come from the base predictors (like the single-label
+        # fit, which boards the un-cloned predictor) and are concatenated with
+        # a leading "label" column so downstream consumers can group by it.
+        boards: list[pd.DataFrame] = []
+        for label in labels:
+            others = [column for column in labels if column != label]
             try:
-                leaderboard = predictor.leaderboard(test_dataset)
+                board = base_predictors[label].leaderboard(
+                    self.DatasetClass(final_test_df.drop(columns=others))
+                )
             except Exception as e:
-                logger.exception("Failed to generate leaderboard")
+                logger.exception("Failed to generate leaderboard for label '%s'", label)
                 raise AutoMLLeaderboardError(
-                    f"Leaderboard generation failed: {e}"
+                    f"Leaderboard generation failed for label '{label}': {e}"
                 ) from e
+            board.insert(0, "label", label)
+            boards.append(board)
+        leaderboard = pd.concat(boards, ignore_index=True)
 
-            test_metrics: dict[str, float] = _compute_tabular_test_metrics(
-                predictor_clone_opt, final_test_df, target_column
+        wrapper = MultilabelTabularPredictor(labels, predictors, predictor_dirs)
+        test_metrics = _compute_multilabel_test_metrics(wrapper, final_test_df, labels)
+        # Mean training-set accuracy across labels that report one — the
+        # multilabel analogue of the single-label train_acc (None when no
+        # label produced an accuracy).
+        train_accs: list[float] = []
+        for label in labels:
+            others = [column for column in labels if column != label]
+            train_metrics = _compute_tabular_test_metrics(
+                predictors[label], final_train_df.drop(columns=others), label
             )
-            # Accuracy of the best model on its own training data — best-effort
-            # (None for regression or when the suite could not be computed).
-            train_metrics: dict[str, float] = _compute_tabular_test_metrics(
-                predictor_clone_opt, final_train_df, target_column
-            )
-            train_acc: float | None = train_metrics.get("accuracy")
-        self.emissions_summary = emissions_tracker.summary
-        return leaderboard, predictor_clone_opt, test_metrics, train_acc
+            if (accuracy := train_metrics.get("accuracy")) is not None:
+                train_accs.append(accuracy)
+        train_acc: float | None = float(np.mean(train_accs)) if train_accs else None
+        return leaderboard, wrapper, test_metrics, train_acc
 
     def train_test_split(
         self, test_df: pd.DataFrame | None, train_df: pd.DataFrame | None = None
