@@ -61,7 +61,7 @@ app/
 
 | Service        | Prefix                | ML backend                      | Notes                                                                                   |
 | -------------- | --------------------- | ------------------------------- | --------------------------------------------------------------------------------------- |
-| Tabular AutoML | `/automl/tabular`     | AutoGluon (`AutoGluonTrainer`)  | classification, regression, time series                                                 |
+| Tabular AutoML | `/automl/tabular`     | AutoGluon (`AutoGluonTrainer`)  | classification, regression, time series, multi-label (one AutoGluon predictor per comma-separated target column) |
 | Vision AutoML  | `/automl/vision`      | generic engine                  | image/video tasks + multimodal (image+tabular); **audio/text task types rejected here** |
 | Audio AutoML   | `/automl/audio`       | generic engine                  | `audio_classification`                                                                  |
 | Text AutoML    | `/automl/text`        | generic engine                  | classification, QA, causal/masked/seq2seq LM                                            |

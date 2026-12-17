@@ -48,9 +48,9 @@ Trains AutoGluon models on CSV/TSV/Parquet datasets fetched from AutoDW.
 | `user_id` | str | *required* | AutoDW user identifier |
 | `dataset_id` | str | *required* | AutoDW dataset identifier |
 | `dataset_version` | str | `v1` | Dataset version |
-| `target_column_name` | str | *required* | Column to predict |
+| `target_column_name` | str | *required* | Column to predict, or a comma-separated list of columns for multi-label (with `task_type=tabular_multilabel`) |
 | `time_stamp_column_name` | str | `None` | Timestamp column (required for time-series tasks) |
-| `task_type` | str | `classification` | One of the supported tabular task types (see OpenAPI docs) |
+| `task_type` | str | `tabular_classification` | One of: `tabular_classification`, `tabular_regression`, `tabular_time_series`, `tabular_multilabel` |
 | `time_budget` | int | `10` | Training time budget in seconds |
 | `num_cpus` | int \| `auto` | `auto` | CPU count for AutoML |
 | `num_gpus` | int \| `auto` | `auto` | GPU count for AutoML |
@@ -58,6 +58,25 @@ Trains AutoGluon models on CSV/TSV/Parquet datasets fetched from AutoDW.
 
 Responses: `200` success (message + leaderboard + emissions), `400` validation
 error, `502` AutoDW communication failure, `500` unexpected error.
+
+> **Multi-label (`task_type=tabular_multilabel`):** AutoGluon 1.x has no
+> native multilabel problem type, so the engine trains one standard
+> `TabularPredictor` per comma-separated target column (whitespace around
+> entries is stripped; every column must exist or the request fails with a
+> 400). The other label columns are dropped from each per-label fit so no
+> label leaks in as a feature. `target_column_name` is deliberately kept a
+> comma-separated string end-to-end (HTTP form → orchestrator → services →
+> trainer) and parsed only inside validation/training, so no list type
+> ripples through the stack — a column name containing a comma therefore
+> cannot be targeted. The time budget is split evenly across labels. The
+> leaderboard carries one AutoGluon board per label with a leading `label`
+> column; test metrics include per-label suites (`<label>:<metric>` keys)
+> plus `hamming_accuracy`, `exact_match_accuracy`, `micro_f1` and `macro_f1`
+> over the binary labels. The uploaded zip holds one predictor directory per
+> label (`labels/label_<i>`) plus a `multilabel_metadata.json` mapping each
+> label to its directory — each is a plain `TabularPredictor` loadable
+> anywhere, see the deployment instructions.
+
 
 ---
 

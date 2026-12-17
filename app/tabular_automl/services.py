@@ -32,7 +32,11 @@ from app.core.service_helpers import (  # noqa: F401 – re-exported for router
 )
 from app.core.utils import jinja_environment, render_template
 from app.ml_engine.model import SUPPORTED_TABULAR_TASK_TYPES
-from app.ml_engine.trainer import AutoGluonTrainer
+from app.ml_engine.trainer import (
+    AutoGluonTrainer,
+    MultilabelTabularPredictor,
+    parse_target_columns,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -141,7 +145,14 @@ def validate_tabular_inputs(
     time_stamp_column_name: str | None = None,
     task_type: str = "tabular_classification",
 ) -> str | None:
-    """Validate required columns and task type for tabular training."""
+    """Validate required columns and task type for tabular training.
+
+    ``target_column_name`` stays a comma-separated *string* on the wire (the
+    endpoint never receives a list); it is parsed here purely for
+    validation. Multi-label training (``task_type='tabular_multilabel'``)
+    requires at least two comma-separated columns, and a comma-separated
+    list is rejected for every other task type.
+    """
 
     if not train_path.exists():
         logger.error(f"Training file not found: {train_path}")
@@ -168,12 +179,49 @@ def validate_tabular_inputs(
         logger.error("Training dataframe is empty")
         return "Training dataframe is empty"
 
-    if target_column_name not in train_df.columns:
-        available_columns = ", ".join(train_df.columns.tolist())
-        logger.error(
-            f"Target column '{target_column_name}' not found. Available columns: {available_columns}"
+    target_columns = parse_target_columns(target_column_name)
+    if not target_columns:
+        logger.error("target_column_name must contain at least one column name")
+        return "target_column_name must contain at least one column name"
+
+    if task_type == "tabular_multilabel" and len(target_columns) < 2:
+        message = (
+            "task_type 'tabular_multilabel' requires at least two "
+            "comma-separated target columns in target_column_name"
         )
-        return f"Target column '{target_column_name}' not found. Available columns: {available_columns}"
+        logger.error(message)
+        return message
+
+    if task_type != "tabular_multilabel" and len(target_columns) > 1:
+        message = (
+            "Multiple comma-separated target columns are only supported with "
+            "task_type 'tabular_multilabel'"
+        )
+        logger.error(message)
+        return message
+
+    missing_columns = [
+        column for column in target_columns if column not in train_df.columns
+    ]
+    if missing_columns:
+        available_columns = ", ".join(train_df.columns.tolist())
+        if len(missing_columns) == 1:
+            logger.error(
+                f"Target column '{missing_columns[0]}' not found. "
+                f"Available columns: {available_columns}"
+            )
+            return (
+                f"Target column '{missing_columns[0]}' not found. "
+                f"Available columns: {available_columns}"
+            )
+        logger.error(
+            f"Target columns {missing_columns} not found. "
+            f"Available columns: {available_columns}"
+        )
+        return (
+            f"Target columns {missing_columns} not found. "
+            f"Available columns: {available_columns}"
+        )
 
     if time_stamp_column_name and time_stamp_column_name not in train_df.columns:
         available_columns = ", ".join(train_df.columns.tolist())
@@ -283,12 +331,22 @@ def train_automl(
         raise AutoMLRuntimeError(f"Unexpected error during training: {e}") from e
 
 
-def deployment_instructions() -> str:
-    """Return the deployment instructions from a markdown file"""
+def deployment_instructions(multilabel: bool = False) -> str:
+    """Return the deployment instructions from a markdown file.
+
+    With ``multilabel=True`` the template renders the multi-label loading
+    recipe first (per-label predictor directories + ``multilabel_metadata.json``)
+    instead of the single-predictor snippet, which does not apply to
+    multi-label models. Used for the in-zip instructions file and the AutoDW
+    upload payload of multi-label fits; the static ``/deployment_instructions/``
+    endpoint renders the default (both sections).
+    """
     if jinja_environment is not None:
         try:
             return render_template(
-                jinja_environment, "tabular_deployment_instructions.md"
+                jinja_environment,
+                "tabular_deployment_instructions.md",
+                multilabel=multilabel,
             )
         except Exception as e:
             logger.error(f"Failed to render deployment instructions: {e}")
@@ -456,12 +514,13 @@ def _extract_ngram_vocab(predictor) -> dict:
     return out
 
 
-def _write_text_feature_mapping_atomic(mapping: dict, mapping_path: Path) -> None:
+def _write_json_atomic(mapping: dict, mapping_path: Path) -> None:
     """Serialize ``mapping`` to JSON, validate it, then atomically replace ``mapping_path``.
 
     Builds the full payload in memory first so a serialization failure never
     leaves a half-written sidecar next to the predictor (which
     ``shutil.make_archive`` would otherwise zip into ``automl_predictor.zip``).
+    Used for the text-feature mapping sidecar and for the multilabel metadata.
     """
     payload = json.dumps(mapping, indent=2, sort_keys=True, ensure_ascii=False)
     # Round-trip before touching disk so consumers never see invalid JSON.
@@ -526,10 +585,29 @@ def serialize_and_zip_predictor(
         logger.error(f"Failed to pickle predictor: {e}")
         raise AutoMLSerializationError(f"Failed to pickle predictor: {e}") from e
 
+    # Multilabel fits: ship a JSON sidecar describing the per-label
+    # sub-predictor directories, so consumers can load each one as a plain
+    # AutoGluon TabularPredictor without needing this engine's code.
+    if isinstance(predictor, MultilabelTabularPredictor):
+        metadata_path = save_model_path / "multilabel_metadata.json"
+        try:
+            _write_json_atomic(predictor.to_metadata(), metadata_path)
+            logger.debug(f"Multilabel metadata written to {metadata_path}")
+        except Exception as e:
+            logger.warning(
+                f"Failed to write multilabel metadata (omitted from zip): {e}"
+            )
+
     try:
         instructions_path = save_model_path / "tabular_deployment_instructions.md"
+        # Multi-label zips lead with the per-label loading recipe — the
+        # generic single-predictor snippet does not apply to them.
         with open(instructions_path, "w") as f:
-            f.write(deployment_instructions())
+            f.write(
+                deployment_instructions(
+                    multilabel=isinstance(predictor, MultilabelTabularPredictor)
+                )
+            )
         logger.debug(f"Deployment instructions written to {instructions_path}")
     except Exception as e:
         logger.debug(f"No deployment_instructions found, {e}")
@@ -537,7 +615,7 @@ def serialize_and_zip_predictor(
     mapping_path = save_model_path / "text_feature_mapping.json"
     try:
         mapping = extract_text_feature_mapping(predictor, save_model_path)
-        _write_text_feature_mapping_atomic(mapping, mapping_path)
+        _write_json_atomic(mapping, mapping_path)
         logger.debug(
             "Text feature mapping written to %s (%s bytes)",
             mapping_path,
@@ -582,8 +660,15 @@ def build_upload_payload(
     algorithm: str | None = None,
     emissions: dict | None = None,
 ) -> tuple[str, dict]:
-    """Return (model_id, form_data_dict) for the AutoDW upload request."""
-    instructions = deployment_instructions()
+    """Return (model_id, form_data_dict) for the AutoDW upload request.
+
+    For multi-label models the ``deployment_instructions`` form field carries
+    the multi-label-first rendering, matching what the user finds inside the
+    uploaded zip.
+    """
+    instructions = deployment_instructions(
+        multilabel=(task_type == "tabular_multilabel")
+    )
     extra = {}
     if isinstance(instructions, str):
         extra["deployment_instructions"] = instructions
@@ -616,6 +701,57 @@ def to_float_or_none(value) -> float | None:
         return None
 
 
+def _column_scores(frame: pd.DataFrame, column: str) -> list[float | None]:
+    """Best-effort float conversion of one leaderboard column (empty if absent)."""
+    if column not in frame.columns:
+        return []
+    return [to_float_or_none(value) for value in frame[column]]
+
+
+def _mean_or_none(values: list[float | None]) -> float | None:
+    """Mean of the non-None entries, or None when there are none."""
+    scores = [value for value in values if value is not None]
+    return sum(scores) / len(scores) if scores else None
+
+
+def _extract_multilabel_metrics_for_autodw(
+    leaderboard: pd.DataFrame,
+    test_metrics: dict[str, float] | None = None,
+    train_acc: float | None = None,
+) -> tuple[dict, str | None]:
+    """Aggregate a multilabel (per-label) leaderboard into AutoDW fields.
+
+    Multilabel leaderboards carry one AutoGluon board per label column under
+    a leading ``label`` column. Each label's best row (boards are sorted
+    best-first, like the single-label fit's ``iloc[0]``) contributes its
+    scores; ``val_acc``/``test_acc`` are the means across labels,
+    ``test_acc`` falling back to the engine-computed ``hamming_accuracy``.
+    ``algorithm`` is the best model of the best-scoring label, and
+    ``train_acc`` passes through (the trainer already reports the per-label
+    mean). Missing values degrade to ``None`` — metadata extraction must
+    never fail an upload.
+    """
+    test_metrics = test_metrics or {}
+    per_label_best = leaderboard.groupby("label", sort=False).head(1)
+
+    test_acc = _mean_or_none(_column_scores(per_label_best, "score_test"))
+    if test_acc is None:
+        test_acc = to_float_or_none(test_metrics.get("hamming_accuracy"))
+
+    if "score_val" in per_label_best.columns:
+        best_row = per_label_best.sort_values("score_val", ascending=False).iloc[0]
+    else:
+        best_row = per_label_best.iloc[0]
+    algorithm = best_row.get("model")
+
+    metrics: dict = {
+        "train_acc": to_float_or_none(train_acc),
+        "val_acc": _mean_or_none(_column_scores(per_label_best, "score_val")),
+        "test_acc": test_acc,
+    }
+    return metrics, str(algorithm) if algorithm is not None else None
+
+
 def extract_tabular_metrics_for_autodw(
     leaderboard,
     test_metrics: dict[str, float] | None = None,
@@ -629,11 +765,17 @@ def extract_tabular_metrics_for_autodw(
     maps to the validation field, ``score_test`` to the test field (falling
     back to the engine's computed test ``accuracy`` when AutoGluon did not
     report a test score), and ``train_acc`` is the best model's accuracy on
-    its own training data. Missing values degrade to ``None`` — metadata
-    extraction must never fail an upload.
+    its own training data. Multilabel leaderboards (a per-label board with a
+    ``label`` column) are aggregated by
+    ``_extract_multilabel_metrics_for_autodw``. Missing values degrade to
+    ``None`` — metadata extraction must never fail an upload.
     """
     best_row: dict = {}
     if isinstance(leaderboard, pd.DataFrame) and not leaderboard.empty:
+        if "label" in leaderboard.columns:
+            return _extract_multilabel_metrics_for_autodw(
+                leaderboard, test_metrics, train_acc
+            )
         best_row = leaderboard.iloc[0].to_dict()
 
     algorithm = best_row.get("model")

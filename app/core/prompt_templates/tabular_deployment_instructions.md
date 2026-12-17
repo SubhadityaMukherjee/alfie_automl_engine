@@ -2,6 +2,39 @@
 
 - Once the AutoML tool is done, it will point you to a folder with the results/or you can find the results.zip from AutoDW
 
+{% if multilabel %}
+## Multi-label model - Loading (task type `tabular_multilabel`)
+
+This model was trained with **one standard AutoGluon predictor per target
+column** — there is no single combined predictor to load. Inside the
+extracted folder:
+
+- the sub-predictors live in `labels/label_0`, `labels/label_1`, ...
+  (directories ending in `-clone-opt` are the deployment-optimized clones)
+- `multilabel_metadata.json` maps each target column to its directory:
+
+```
+import json
+from autogluon.tabular import TabularPredictor
+
+with open("multilabel_metadata.json") as f:
+    metadata = json.load(f)
+
+predictors = {
+    label: TabularPredictor.load(directory)
+    for label, directory in metadata["predictor_dirs"].items()
+}
+for label, predictor in predictors.items():
+    print(label, predictor.predict(test_data))
+```
+
+- Each sub-predictor expects the feature columns it was trained with — the
+  other target columns are not features and must not be required for
+  prediction
+- `predictor.pkl` in the zip root is the training engine's runtime handle;
+  unpickling it needs the ALFIE AutoML engine code, so deploy the per-label
+  directories instead
+{% else %}
 ## Tabular model - Loading
 
 - Once you have this folder (extract the zip if it is one), you can simply do
@@ -14,7 +47,39 @@ predictor = TabularPredictor.load(predictor_path)
 - Now to predict something you can do, `predictor.predict(test_data)` or `predictor.predict(test_data, model = 'X')` for a specific model
 - For more instructions on how to use this, please refer to the [AutoGluon documentation page](https://auto.gluon.ai/stable/tutorials/tabular/tabular-essentials.html#loading-a-trained-predictor)
 
+## Multi-label models (task type `tabular_multilabel`)
+
+- Multi-label fits train one standard AutoGluon predictor per target column —
+  there is no single combined predictor to load. The sub-predictors live in
+  `labels/label_0`, `labels/label_1`, ... inside the extracted folder
+  (directories ending in `-clone-opt` are the deployment-optimized clones).
+- `multilabel_metadata.json` in the same folder maps each target column to its
+  directory:
+
+```
+import json
+from autogluon.tabular import TabularPredictor
+
+with open("multilabel_metadata.json") as f:
+    metadata = json.load(f)
+
+predictors = {
+    label: TabularPredictor.load(directory)
+    for label, directory in metadata["predictor_dirs"].items()
+}
+for label, predictor in predictors.items():
+    print(label, predictor.predict(test_data))
+```
+
+- Each sub-predictor expects the feature columns it was trained with — the
+  other target columns are not features and must not be required for
+  prediction.
+{% endif %}
+
 ## Tabular model - Deployment
+{% if multilabel %}
+- The deployment considerations below apply to each per-label sub-predictor.
+{% endif %}
 
 ## Deployment Considerations
 

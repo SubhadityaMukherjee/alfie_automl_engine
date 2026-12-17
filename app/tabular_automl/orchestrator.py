@@ -67,6 +67,10 @@ class TabularTrainingRequest:
 
     user_id: str
     dataset_id: str
+    # Deliberately a single comma-separated string (multi-label:
+    # "col_a, col_b"), matching the HTTP form field so no list type has to
+    # ripple through the stack. Parsed only inside input validation and the
+    # trainer (see app.ml_engine.trainer.parse_target_columns).
     target_column_name: str
     task_type: str
     time_budget: int

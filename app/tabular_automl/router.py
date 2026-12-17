@@ -95,7 +95,17 @@ async def find_best_model_for_mvp(
         str | None, Form(description="Dataset version (e.g., 'v1', 'v2')")
     ] = "v1",
     target_column_name: Annotated[
-        str, Form(..., description="Name of the target column")
+        str,
+        Form(
+            ...,
+            description=(
+                "Name of the target column, or a comma-separated list of "
+                "target columns for multi-label training "
+                "(task_type=tabular_multilabel). Deliberately a single "
+                "string on the wire; it is parsed internally so no list "
+                "type ripples through the stack."
+            ),
+        ),
     ] = "",
     time_stamp_column_name: Annotated[
         str | None,
@@ -108,7 +118,7 @@ async def find_best_model_for_mvp(
             description="Type of ML task",
             examples=SUPPORTED_TABULAR_TASK_TYPES,
         ),
-    ] = "classification",
+    ] = "tabular_classification",
     time_budget: Annotated[int, Form(..., description="Time budget in seconds")] = 10,
     num_cpus: Annotated[
         int | str,
@@ -131,6 +141,13 @@ async def find_best_model_for_mvp(
 ) -> JSONResponse:
     """
     Fetch a tabular dataset from AutoDW, run AutoML training, and upload the best model.
+
+    ``target_column_name`` is one column, or a comma-separated list of
+    columns for multi-label training (``task_type=tabular_multilabel``):
+    the engine then trains one AutoGluon predictor per label column within
+    the shared time budget (split evenly across labels) and reports
+    per-label metrics plus hamming/exact-match accuracy. The parameter stays
+    a comma-separated string end-to-end — it is parsed internally only.
 
     Steps (performed in the orchestrator):
       1. Fetch dataset metadata from AutoDW.
@@ -173,7 +190,11 @@ async def find_best_model_for_mvp(
                 "version": result.version,
                 "emissions": result.emissions,
                 "deployment_instructions": render_deployment_instructions(
-                    deployment_instructions
+                    # Multi-label models render the per-label loading recipe
+                    # first; other task types get the generic instructions.
+                    lambda: deployment_instructions(
+                        multilabel=(task_type == "tabular_multilabel")
+                    )
                 ),
                 "process_log": get_process_log(),
             },
