@@ -9,41 +9,26 @@ consolidated ML engine (`app/ml_engine`).
 ![System components](images/flow.png)
 
 ```mermaid
-flowchart TB
+flowchart LR
     User(["Users / ALFIE web app"])
 
+    AGCORE["Agentic Core<br>orchestrates all AutoML calls"]
+
     subgraph Engine["ALFIE AutoML Engine"]
-        subgraph Core["app/core - shared library"]
+        subgraph Services["Training services · router → orchestrator → services"]
             direction LR
-            COREUTILS["config · logging · typed errors · concurrency"]
-            DWHELP["AutoDW helpers"]
-            CHAT["ChatHandler (Azure AI)"]
-        end
-
-        subgraph MLE["app/ml_engine - consolidated ML engine"]
-            direction TB
-            HPO["Optuna HPO"]
-            FABRIC["Lightning Fabric trainer"]
-            HFM["Hugging Face models<br>image · video · audio · text · multimodal"]
-            TABENG["AutoGluon tabular engine<br>classification · regression · time series"]
-            HPO --> FABRIC
-            FABRIC --> HFM
-        end
-
-        subgraph Tabular["app/tabular_automl · /automl/tabular"]
-            TBR["tabular endpoint"]
-        end
-
-        subgraph Vision["app/vision_automl · /automl/vision"]
-            VIR["vision endpoint"]
-        end
-
-        subgraph Audio["app/audio_automl · /automl/audio"]
-            AUR["audio endpoint"]
-        end
-
-        subgraph Text["app/text_automl · /automl/text"]
-            TER["text endpoint"]
+            subgraph Tabular["app/tabular_automl<br>/automl/tabular"]
+                TBR["tabular endpoint"]
+            end
+            subgraph Vision["app/vision_automl<br>/automl/vision"]
+                VIR["vision endpoint"]
+            end
+            subgraph Audio["app/audio_automl<br>/automl/audio"]
+                AUR["audio endpoint"]
+            end
+            subgraph Text["app/text_automl<br>/automl/text"]
+                TER["text endpoint"]
+            end
         end
 
         subgraph Plus["app/automlplus · /automl/automl_plus"]
@@ -51,30 +36,38 @@ flowchart TB
             ACC["web accessibility + readability"]
             VLMT["VLM tools<br>alt text · image prompts · image-to-website"]
         end
+
+        subgraph MLE["app/ml_engine - consolidated ML engine"]
+            direction TB
+            HPO["Optuna HPO"] --> FABRIC["Lightning Fabric trainer"]
+            FABRIC --> HFM["Hugging Face models<br>image · video · audio · text · multimodal"]
+            TABENG["AutoGluon tabular engine<br>classification · regression ·<br>time series · multi-label"]
+        end
+
+        subgraph Core["app/core - shared library"]
+            direction LR
+            COREUTILS["config · logging · typed errors · concurrency"]
+            DWHELP["AutoDW helpers"]
+            EMIS["emissions tracking<br>(codecarbon)"]
+            CHAT["ChatHandler (Azure AI)"]
+        end
     end
 
     AutoDW[("AutoDW<br>dataset and model store")]
 
-    User --> Tabular
-    User --> Vision
-    User --> Audio
-    User --> Text
-    User --> Plus
-    Tabular --> MLE
-    Vision --> MLE
-    Audio --> MLE
-    Text --> MLE
-    Tabular --> Core
-    Vision --> Core
-    Audio --> Core
-    Text --> Core
+    User --> AGCORE
+    AGCORE --> Tabular
+    AGCORE --> Vision
+    AGCORE --> Audio
+    AGCORE --> Text
+    AGCORE --> Plus
+    Services --> MLE
+    Services --> Core
     Plus --> Core
     MLE --> Core
-    Tabular -- "fetch datasets / upload models" --> AutoDW
-    Vision -- "fetch datasets / upload models" --> AutoDW
-    Audio -- "fetch datasets / upload models" --> AutoDW
-    Text -- "fetch datasets / upload models" --> AutoDW
-    Plus -- "LLM/VLM calls" --> CHAT
+    AutoDW -- "fetch datasets & metadata" --> Services
+    Services -- "upload trained model,<br>metrics & emissions, leaderboard" --> AutoDW
+    CHAT ~~~ AutoDW
 ```
 
 ## Unified API
