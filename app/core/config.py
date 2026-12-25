@@ -97,6 +97,12 @@ class Settings(BaseSettings):
     # country uses codecarbon's offline tracker (deterministic, no network);
     # set another code for deployments elsewhere, or leave it empty ("") to
     # autodetect the location from the server's IP.
+    # Best-effort ONNX export of trained torch models. When enabled, vision/
+    # text/audio runs additionally save ``model.onnx`` next to ``model.pt`` in
+    # the uploaded zip; export failures are logged and skipped (model.pt
+    # always ships). Tabular (AutoGluon) predictors are never exported.
+    onnx_export_enabled: bool = True
+
     emissions_country_iso_code: str = "NLD"
 
 

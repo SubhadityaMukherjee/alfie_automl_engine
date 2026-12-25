@@ -52,6 +52,7 @@ from app.ml_engine.configs import load_task_config
 # Backward-compat import alias kept for external code that references
 # ClassificationData / ClassificationModel directly.
 from app.ml_engine.model import ImageClassificationModel  # noqa: F401
+from app.ml_engine.onnx_export import export_best_model_if_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -946,6 +947,13 @@ def run_optuna_search(
 
     best_trial_dir = run_dir / f"trial_{study.best_trial.number}"
     _copy_best_trial_artifacts(best_trial_dir, workdir)
+
+    # Best-effort ONNX export of the winning torch model (vision/text/audio;
+    # tabular never goes through this path). Writes model.onnx next to
+    # model.pt so it ships in the uploaded zip; failures are logged and
+    # skipped — model.pt always ships.
+    if get_settings().onnx_export_enabled:
+        export_best_model_if_enabled(Path(workdir) / "model" / "model.pt", task_type)
 
     # Ship the per-run emissions CSV inside the model folder so it lands in
     # the zip built by serialize_and_zip_model (and reaches AutoDW).

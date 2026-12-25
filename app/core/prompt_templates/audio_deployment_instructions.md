@@ -75,3 +75,20 @@ label = id2label[str(logits.argmax(dim=-1).item())]
 - For throughput, batch clips per request or run multiple workers; for
   latency, keep the model warm and avoid disk access during requests
 - GPU is optional: the checkpoints run on CPU, at lower throughput
+
+## Optional ONNX artifact
+
+The zip may include `model.onnx` alongside `model.pt` — a best-effort ONNX
+export of the winning model. Load it with onnxruntime when you prefer ONNX
+serving (preprocess raw audio the same way the training pipeline did):
+
+```python
+import onnxruntime as ort
+import numpy as np
+
+sess = ort.InferenceSession("model.onnx", providers=["CPUExecutionProvider"])
+logits = sess.run(None, {"input_values": waveform.astype(np.float32)})[0]
+```
+
+If `model.onnx` is absent, the export was not possible for that model —
+deploy from `model.pt` instead.
